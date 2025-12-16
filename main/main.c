@@ -1,29 +1,52 @@
+#include <stdio.h>
 #include <string.h>
+
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 
-#include "esp_event.h"
 #include "esp_log.h"
-#include "esp_wifi.h"
-#include "esp_netif.h"
 #include "esp_system.h"
+#include "esp_event.h"
+#include "esp_netif.h"
+#include "esp_wifi.h"
 
 #include "nvs_flash.h"
 
 #include "wifi_provisioning/manager.h"
-#include "wifi_provisioning/scheme_softap.h"
+#include "wifi_provisioning/scheme_ble.h"
 
-static const char *TAG = "WIFI_PROV";
+static const char *TAG = "BLE_PROV";
 
-/* ============================================================
- * Provisioning Event Handler
- * ============================================================ */
+/* ---------- Wi-Fi Event Handler ---------- */
+static void wifi_event_handler(void *arg,
+                               esp_event_base_t event_base,
+                               int32_t event_id,
+                               void *event_data)
+{
+    if (event_base == WIFI_EVENT && event_id == WIFI_EVENT_STA_START) {
+        esp_wifi_connect();
+    }
+
+    if (event_base == WIFI_EVENT && event_id == WIFI_EVENT_STA_DISCONNECTED) {
+        ESP_LOGI(TAG, "Wi-Fi disconnected, retrying...");
+        esp_wifi_connect();
+    }
+
+    if (event_base == IP_EVENT && event_id == IP_EVENT_STA_GOT_IP) {
+        ip_event_got_ip_t *event = (ip_event_got_ip_t *)event_data;
+        ESP_LOGI(TAG, "Connected! IP Address: " IPSTR,
+                 IP2STR(&event->ip_info.ip));
+    }
+}
+
+/* ---------- Provisioning Event Handler ---------- */
 static void prov_event_handler(void *arg,
                                esp_event_base_t event_base,
                                int32_t event_id,
                                void *event_data)
 {
     if (event_base == WIFI_PROV_EVENT) {
+
         switch (event_id) {
 
         case WIFI_PROV_START:
@@ -32,20 +55,25 @@ static void prov_event_handler(void *arg,
 
         case WIFI_PROV_CRED_RECV: {
             wifi_sta_config_t *wifi_sta_cfg = (wifi_sta_config_t *)event_data;
-            ESP_LOGI(TAG, "Received SSID: %s",
-                     (const char *)wifi_sta_cfg->ssid);
+            ESP_LOGI(TAG, "Received Wi-Fi credentials:");
+            ESP_LOGI(TAG, "SSID: %s", (const char *)wifi_sta_cfg->ssid);
             break;
         }
 
         case WIFI_PROV_CRED_SUCCESS:
-            ESP_LOGI(TAG, "Provisioning successful");
-            ESP_LOGI(TAG, "Connecting to Wi-Fi...");
-            esp_wifi_connect();
+            ESP_LOGI(TAG, "Wi-Fi credentials applied successfully");
             break;
 
         case WIFI_PROV_END:
-            ESP_LOGI(TAG, "Provisioning ended");
+            ESP_LOGI(TAG, "Provisioning finished (App Step-3 will complete)");
+
+            /* IMPORTANT:
+             * Give the mobile app time to read final status
+             */
+            vTaskDelay(pdMS_TO_TICKS(3000));
+
             wifi_prov_mgr_deinit();
+            ESP_LOGI(TAG, "Provisioning manager deinitialized");
             break;
 
         default:
@@ -54,80 +82,70 @@ static void prov_event_handler(void *arg,
     }
 }
 
-/* ============================================================
- * Wi-Fi Init (STA only)
- * ============================================================ */
-static void wifi_init_sta(void)
+/* ---------- app_main ---------- */
+void app_main(void)
 {
+    ESP_ERROR_CHECK(nvs_flash_init());
     ESP_ERROR_CHECK(esp_netif_init());
     ESP_ERROR_CHECK(esp_event_loop_create_default());
 
+    /* Create default Wi-Fi STA */
     esp_netif_create_default_wifi_sta();
-    esp_netif_create_default_wifi_ap();  
 
-    wifi_init_config_t cfg = WIFI_INIT_CONFIG_DEFAULT();
-    ESP_ERROR_CHECK(esp_wifi_init(&cfg));
+    /* Register Wi-Fi & IP events */
+    ESP_ERROR_CHECK(
+        esp_event_handler_register(
+            WIFI_EVENT,
+            ESP_EVENT_ANY_ID,
+            wifi_event_handler,
+            NULL));
 
-    ESP_ERROR_CHECK(esp_wifi_set_mode(WIFI_MODE_STA));
+    ESP_ERROR_CHECK(
+        esp_event_handler_register(
+            IP_EVENT,
+            IP_EVENT_STA_GOT_IP,
+            wifi_event_handler,
+            NULL));
 
-    ESP_ERROR_CHECK(esp_wifi_start());
-}
-
-/* ============================================================
- * app_main
- * ============================================================ */
-void app_main(void)
-{
-    bool provisioned = false;
-
-    /* Initialize NVS */
-    esp_err_t ret = nvs_flash_init();
-    if (ret == ESP_ERR_NVS_NO_FREE_PAGES ||
-        ret == ESP_ERR_NVS_NEW_VERSION_FOUND) {
-        ESP_ERROR_CHECK(nvs_flash_erase());
-        ESP_ERROR_CHECK(nvs_flash_init());
-    }
+    /* Register provisioning events */
+    ESP_ERROR_CHECK(
+        esp_event_handler_register(
+            WIFI_PROV_EVENT,
+            ESP_EVENT_ANY_ID,
+            prov_event_handler,
+            NULL));
 
     /* Initialize Wi-Fi */
-    wifi_init_sta();
+    wifi_init_config_t wifi_cfg = WIFI_INIT_CONFIG_DEFAULT();
+    ESP_ERROR_CHECK(esp_wifi_init(&wifi_cfg));
 
-    /* Check provisioning status */
+    /* ---------- Provisioning Manager ---------- */
+    wifi_prov_mgr_config_t prov_cfg = {
+        .scheme = wifi_prov_scheme_ble,
+        .scheme_event_handler = WIFI_PROV_SCHEME_BLE_EVENT_HANDLER_FREE_BT
+    };
+
+    ESP_ERROR_CHECK(wifi_prov_mgr_init(prov_cfg));
+
+    bool provisioned = false;
     ESP_ERROR_CHECK(wifi_prov_mgr_is_provisioned(&provisioned));
 
     if (!provisioned) {
 
-        ESP_LOGI(TAG, "Device NOT provisioned, starting SoftAP provisioning");
+        ESP_LOGI(TAG, "Starting BLE provisioning");
 
-        wifi_prov_mgr_config_t config = {
-            .scheme = wifi_prov_scheme_softap,
-            .scheme_event_handler = WIFI_PROV_EVENT_HANDLER_NONE
-        };
-
-        ESP_ERROR_CHECK(wifi_prov_mgr_init(config));
-
-        ESP_ERROR_CHECK(esp_event_handler_register(
-            WIFI_PROV_EVENT,
-            ESP_EVENT_ANY_ID,
-            &prov_event_handler,
-            NULL));
-
-        const char *service_name = "ESP32_PROV";
-        const char *service_key  = "12345678";
-
-        ESP_ERROR_CHECK(wifi_prov_mgr_start_provisioning(
-            WIFI_PROV_SECURITY_1,
-            service_key,
-            service_name,
-            NULL
-        ));
-
-        ESP_LOGI(TAG, "Provisioning AP started");
-        ESP_LOGI(TAG, "SSID: %s", service_name);
-        ESP_LOGI(TAG, "PASS: %s", service_key);
+        ESP_ERROR_CHECK(
+            wifi_prov_mgr_start_provisioning(
+                WIFI_PROV_SECURITY_1,   // Security
+                "abcd1234",             // Proof of Possession
+                "ESP32_BLE_PROV",       // BLE device name
+                NULL                    // Service key (unused for BLE)
+            )
+        );
 
     } else {
-
-        ESP_LOGI(TAG, "Already provisioned, connecting to Wi-Fi");
-        esp_wifi_connect();
+        ESP_LOGI(TAG, "Already provisioned, starting Wi-Fi");
+        ESP_ERROR_CHECK(esp_wifi_set_mode(WIFI_MODE_STA));
+        ESP_ERROR_CHECK(esp_wifi_start());
     }
 }

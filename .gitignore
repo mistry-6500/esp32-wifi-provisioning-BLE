@@ -1,19 +1,5 @@
-# ESP-IDF build files
-/build/
+/build
 /sdkconfig
 /sdkconfig.old
-
-# Editor files
-.vscode/
-.idea/
-
-# Python cache
-__pycache__/
-*.pyc
-
-# OS files
-.DS_Store
-Thumbs.db
-
-# Logs
-*.log
+/components
+/dependencies.lock
